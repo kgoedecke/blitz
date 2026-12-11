@@ -39,6 +39,8 @@ mod document;
 /// The nodes themsleves, and their data.
 pub mod node;
 
+#[cfg(all(feature = "svg", any(target_os = "android", test)))]
+mod android_fonts;
 mod config;
 /// CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`, `CSSRule`)
 mod cssom;

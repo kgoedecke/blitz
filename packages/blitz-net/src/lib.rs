@@ -4,6 +4,8 @@
 
 use blitz_traits::net::{AbortSignal, Body, Bytes, NetHandler, NetProvider, NetWaker, Request};
 use data_url::DataUrl;
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+use std::time::Duration;
 use std::{
     collections::HashMap,
     marker::PhantomData,
@@ -22,6 +24,16 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:60.0) Gecko/2010010
 
 /// Matches real browsers' per-origin cap of 6.
 const PER_HOST_MAX_CONCURRENT: usize = 6;
+
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn timed_client_builder(
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
+}
 
 type HostLimits = Arc<Mutex<HashMap<String, Arc<Semaphore>>>>;
 
@@ -84,7 +96,17 @@ pub struct Provider {
 }
 impl Provider {
     pub fn new(waker: Option<Arc<dyn NetWaker>>) -> Self {
+        #[cfg(target_os = "android")]
+        let builder = timed_client_builder(Duration::from_secs(15), Duration::from_secs(90));
+        #[cfg(not(target_os = "android"))]
         let builder = reqwest::Client::builder();
+        Self::with_client_builder(waker, builder)
+    }
+
+    fn with_client_builder(
+        waker: Option<Arc<dyn NetWaker>>,
+        builder: reqwest::ClientBuilder,
+    ) -> Self {
         #[cfg(feature = "cookies")]
         let builder = builder.cookie_store(true);
         let client = builder.build().unwrap();
@@ -454,4 +476,101 @@ impl ReqwestExt for RequestBuilder {
 struct DummyNetWaker;
 impl NetWaker for DummyNetWaker {
     fn wake(&self, _client_id: usize) {}
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use blitz_traits::net::Url;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    async fn server(reply: &'static [u8], stall: bool) -> (Url, oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/resource",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (started, ready) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(reply).await.unwrap();
+            let _ = started.send(());
+            if stall {
+                pending::<()>().await;
+            }
+            drop(socket);
+        });
+        (url, ready)
+    }
+
+    fn timed_provider(waker: Option<Arc<dyn NetWaker>>) -> Provider {
+        Provider::with_client_builder(
+            waker,
+            timed_client_builder(Duration::from_millis(500), Duration::from_secs(1)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_wakes_the_renderer_and_clears_loading() {
+        struct Record(Arc<AtomicBool>);
+        impl NetHandler for Record {
+            fn bytes(self: Box<Self>, _: String, _: Bytes) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        const PARTIAL_BODY: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nCache-Control: no-store\r\n\r\nabc";
+        for reply in [b"".as_slice(), PARTIAL_BODY] {
+            let (url, ready) = server(reply, true).await;
+            let woken = Arc::new(AtomicUsize::new(0));
+            let notifications = woken.clone();
+            let waker = Arc::new(move |_: usize| {
+                notifications.fetch_add(1, Ordering::SeqCst);
+            });
+            let provider = timed_provider(Some(waker));
+            let received = Arc::new(AtomicBool::new(false));
+
+            provider.fetch(1, Request::get(url), Box::new(Record(received.clone())));
+            assert!(!provider.is_empty());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                ready.await.unwrap();
+                while !provider.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a stalled request kept the renderer loading");
+            assert_eq!(woken.load(Ordering::SeqCst), 1);
+            assert!(!received.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_response_still_delivers_its_bytes() {
+        let (url, _ready) = server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nhello",
+            false,
+        )
+        .await;
+        let (_, bytes) = timed_provider(None)
+            .fetch_async(Request::get(url))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello");
+    }
 }

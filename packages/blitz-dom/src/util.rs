@@ -46,6 +46,10 @@ use usvg::fontdb;
 #[cfg(feature = "svg")]
 pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
+    // fontdb has no Android branch in `load_system_fonts`: it would leave the database empty.
+    #[cfg(target_os = "android")]
+    crate::android_fonts::load_system_fonts(&mut db);
+    #[cfg(not(target_os = "android"))]
     db.load_system_fonts();
     Arc::new(db)
 });
